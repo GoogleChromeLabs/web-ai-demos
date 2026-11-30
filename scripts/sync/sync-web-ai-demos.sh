@@ -15,6 +15,9 @@
 #   skip    Not a publishable static site: a server app, a library, a Chrome
 #           extension, a CLI tool, or a folder with no entry point.
 #
+# The last step generates the listing page at the root of that path, so that
+# https://chrome.dev/web-ai-demos/ lists whatever the repository holds.
+#
 # Run with --list first to see the plan without building or uploading anything.
 
 set -uo pipefail
@@ -30,6 +33,7 @@ Usage: sync-web-ai-demos.sh [options]
                 build, no upload. Use this to check the heuristics.
   --only NAME   Restrict to one demo folder. Repeatable.
   --no-build    Sync static demos only; report buildable ones as skipped.
+  --no-index    Leave the listing page at the root of the bucket path alone.
   --no-pull     Use the existing checkout as-is, without fetch/reset.
   -h, --help    Show this help.
 
@@ -51,6 +55,31 @@ GCS_BUCKET="gs://chrome-dev-demos/public/web-ai-demos/"
 # Builds are told about it so that absolute asset URLs resolve. Needs a leading
 # and a trailing slash.
 PUBLIC_BASE_PATH="/web-ai-demos/"
+
+# The listing page at the root of the bucket path, generated from the demos a
+# run publishes, so that a demo added to the repository appears on it without
+# anyone editing a page by hand.
+INDEX_PAGE="index.html"
+INDEX_PAGE_TITLE="Web AI demos"
+
+# Origin the demos are served from. The listing page needs absolute URLs,
+# because its thumbnails are rendered from the published pages.
+PUBLIC_ORIGIN="https://chrome.dev"
+
+# Thumbnails come from the eleventy screenshot service, which renders a URL on
+# demand. A run stores what it gets next to the demos and the listing page
+# serves that copy: the service answers a render it could not finish with a
+# placeholder image under HTTP 200 and a day of cache lifetime, so a listing
+# page that linked the service directly would show gray boxes for hours. A
+# stored thumbnail is also kept when a later fetch fails, and the fetch is
+# retried on the next run.
+SCREENSHOT_SERVICE="https://v1.screenshot.11ty.dev"
+SCREENSHOT_SIZE="opengraph"
+THUMBNAIL_DIR_NAME="thumbnails"
+
+# How old a stored thumbnail may get before a run fetches it again. A demo
+# whose thumbnail is still fresh costs a run nothing.
+THUMBNAIL_MAX_AGE_DAYS=7
 
 # Default run mode. Override per-invocation with --dry-run / --live.
 DRY_RUN="true"
@@ -138,6 +167,7 @@ EXCLUDE_GLOBS=(
 LIST_ONLY="false"
 DO_BUILD="true"
 DO_PULL="true"
+DO_INDEX="true"
 ONLY_FOLDERS=()
 
 while [ $# -gt 0 ]; do
@@ -146,6 +176,7 @@ while [ $# -gt 0 ]; do
         --live)     DRY_RUN="false" ;;
         --list)     LIST_ONLY="true" ;;
         --no-build) DO_BUILD="false" ;;
+        --no-index) DO_INDEX="false" ;;
         --no-pull)  DO_PULL="false" ;;
         --only)
             if [ -z "${2:-}" ]; then
@@ -164,11 +195,18 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+# Arguments every upload shares. gcloud storage parallelizes on its own (no -m
+# needed). --recursive (-r) syncs recursively, and
+# --delete-unmatched-destination-objects (-d) deletes extra files at the
+# destination. No --exclude here on purpose, see EXCLUDE_GLOBS: with nothing
+# hidden from it, the delete pass also cleans up files an earlier run left
+# behind.
+rsync_args=(storage rsync --recursive --delete-unmatched-destination-objects)
+
 if [ "$DRY_RUN" = "true" ]; then
-    GCLOUD_DRY_RUN_FLAG="--dry-run"
+    rsync_args+=(--dry-run)
     echo "⚠️  DRY RUN MODE ACTIVE: No files will be uploaded or deleted. ⚠️"
 else
-    GCLOUD_DRY_RUN_FLAG=""
     echo "🚀 LIVE RUN MODE ACTIVE: Files will be synchronized. 🚀"
 fi
 
@@ -201,6 +239,35 @@ stage_for_upload() {
     find "$staged" \( "${prune[@]}" \) -exec rm -rf {} + 2>/dev/null
 
     printf '%s\n' "$staged"
+}
+
+# Percent-encodes $1 for use as one segment of a URL.
+url_encode() {
+    node -e 'process.stdout.write(encodeURIComponent(process.argv[1]))' "$1"
+}
+
+# Runs the upload command in $@, up to three times with a growing pause.
+#
+# Uploads occasionally die on a transient error from the Enterprise Certificate
+# Proxy, which signs gcloud's requests with the machine certificate ("ECP Proxy
+# indicated an internal error: Failed to forward request", sometimes as a
+# gcloud crash). A second attempt a few seconds later goes through. An rsync
+# resumes where it stopped, so whatever made it up stays up.
+retry_upload() {
+    local attempt delay=10 attempts=3
+
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+        "$@" && return 0
+
+        if [ "$attempt" -lt "$attempts" ]; then
+            echo "  ↩️  Upload failed (attempt $attempt of $attempts)," \
+                "retrying in ${delay}s..."
+            sleep "$delay"
+            delay=$((delay * 2))
+        fi
+    done
+
+    return 1
 }
 
 # Turns a path into something safe to use as a log file name.
@@ -256,6 +323,56 @@ try {
   console.log((pkg.scripts || {})[process.argv[2]] || "");
 } catch { console.log(""); }
 ' "$1" "$2" 2>/dev/null
+}
+
+# Prints the <title> of the HTML file in $1 as a single line. Prints nothing
+# and returns non-zero when the file has no usable title, so that a caller can
+# fall back to something else.
+page_title() {
+    node -e '
+const fs = require("fs");
+let html;
+try {
+  html = fs.readFileSync(process.argv[1], "utf8");
+} catch {
+  process.exit(1);
+}
+
+const match = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+if (!match) process.exit(1);
+
+const named = { amp: "&", lt: "<", gt: ">", quot: "\"", nbsp: " " };
+const title = match[1]
+  .replace(/<[^>]*>/g, " ")
+  .replace(/&(amp|lt|gt|quot|nbsp);/g, (whole, name) => named[name])
+  .replace(/&#(\d+);/g, (whole, code) => String.fromCharCode(Number(code)))
+  .replace(/\s+/g, " ")
+  .trim();
+
+if (!title) process.exit(1);
+console.log(title);
+' "$1" 2>/dev/null
+}
+
+# Prints the title to list the demo in the folder $1 under, which is the
+# <title> of the page it ships. Prints nothing when none of the usual entry
+# points has one, which leaves the name to the listing page itself.
+demo_title() {
+    local folder="$1" candidate title
+
+    # In the order a bundler would take them as its entry point.
+    for candidate in \
+        "$folder/index.html" \
+        "$folder/public/index.html" \
+        "$folder/src/index.html"; do
+        [ -f "$candidate" ] || continue
+        if title="$(page_title "$candidate")" && [ -n "$title" ]; then
+            printf '%s\n' "$title"
+            return 0
+        fi
+    done
+
+    return 1
 }
 
 # Decides what to do with the app in the directory $1. Prints
@@ -449,46 +566,292 @@ sync_to_bucket() {
 
     echo "  ☁️  Syncing $source_dir -> $destination"
 
-    # Uploads occasionally die on a transient error from the Enterprise
-    # Certificate Proxy, which signs gcloud's requests with the machine
-    # certificate ("ECP Proxy indicated an internal error: Failed to forward
-    # request", sometimes as a gcloud crash). A second attempt a few seconds
-    # later goes through, so retry before calling the demo failed. rsync
-    # resumes rather than starting over: whatever made it up stays up.
-    local attempt delay=10 attempts=3
-
-    for ((attempt = 1; attempt <= attempts; attempt++)); do
-        # gcloud storage parallelizes on its own (no -m needed).
-        # --recursive (-r): recursive sync
-        # --delete-unmatched-destination-objects (-d): delete extra files at
-        #   destination. No --exclude here on purpose, see EXCLUDE_GLOBS: with
-        #   nothing hidden from it, this also cleans up files an earlier run
-        #   left behind.
-        if gcloud storage rsync "$staged" "$destination" \
-            --recursive \
-            --delete-unmatched-destination-objects \
-            $GCLOUD_DRY_RUN_FLAG; then
-            if [ "$DRY_RUN" = "true" ]; then
-                echo "  🔎 Dry run output complete for $demo_name. (No changes made)"
-            else
-                echo "  👍 Synchronization complete for $demo_name."
-            fi
-            rm -rf "$staged"
-            return 0
+    if retry_upload gcloud "${rsync_args[@]}" "$staged" "$destination"; then
+        if [ "$DRY_RUN" = "true" ]; then
+            echo "  🔎 Dry run output complete for $demo_name. (No changes made)"
+        else
+            echo "  👍 Synchronization complete for $demo_name."
         fi
-
-        if [ "$attempt" -lt "$attempts" ]; then
-            echo "  ↩️  rsync failed for $demo_name (attempt $attempt of $attempts)," \
-                "retrying in ${delay}s..."
-            sleep "$delay"
-            delay=$((delay * 2))
-        fi
-    done
+        rm -rf "$staged"
+        return 0
+    fi
 
     # Staged copies are dropped as soon as a demo is done, so that a run holds
     # one of them at a time instead of a copy of every demo it has published.
     rm -rf "$staged"
-    echo "  ❌ Warning: gcloud storage rsync failed for $demo_name after $attempts attempts."
+    echo "  ❌ Warning: gcloud storage rsync failed for $demo_name."
+    return 1
+}
+
+# Fetches the thumbnail of the demo published as $1 into the directory $2, when
+# there is no fresh one there already. Returns non-zero when that directory
+# holds no thumbnail for the demo afterwards, which leaves it off the listing.
+fetch_thumbnail() {
+    local demo_name="$1" dir="$2"
+    local target="$dir/$demo_name.jpeg"
+    local staged="$target.fetching"
+    local url type
+
+    if [ -f "$target" ] &&
+        [ -z "$(find "$target" -mtime "+$THUMBNAIL_MAX_AGE_DAYS" -print -quit)" ]; then
+        return 0
+    fi
+
+    url="$SCREENSHOT_SERVICE/$(url_encode \
+        "$PUBLIC_ORIGIN$PUBLIC_BASE_PATH$demo_name/")/$SCREENSHOT_SIZE/"
+
+    type="$(curl --silent --show-error --location --max-time 120 \
+        --output "$staged" --write-out '%{content_type}' "$url" 2>/dev/null)"
+
+    # A render the service could not finish comes back as a placeholder SVG
+    # under HTTP 200, so the content type is what says whether this is a
+    # screenshot.
+    if [ "${type%%;*}" = "image/jpeg" ] && [ -s "$staged" ]; then
+        mv "$staged" "$target"
+        return 0
+    fi
+
+    rm -f "$staged"
+    [ -f "$target" ] && return 0
+    return 1
+}
+
+# Brings the thumbnails the bucket already holds into the directory $1, so that
+# a run starts from what is published: the upload below deletes whatever the
+# bucket holds that this directory does not. A bucket with no thumbnails yet,
+# and a machine that cannot read them, both leave the directory as it was.
+restore_thumbnails() {
+    local dir="$1"
+    local source="$GCS_BUCKET$THUMBNAIL_DIR_NAME"
+
+    # A read, so it happens in a dry run as well, and with its own arguments,
+    # since the shared ones would have it delete in the wrong direction.
+    gcloud storage rsync "$source" "$dir" --recursive >/dev/null 2>&1
+    return 0
+}
+
+# Uploads the thumbnail directory $1 to the bucket. The delete pass drops the
+# thumbnails of demos that are gone.
+publish_thumbnails() {
+    local source="$1"
+    local destination="$GCS_BUCKET$THUMBNAIL_DIR_NAME"
+
+    echo "  ☁️  Syncing thumbnails -> $destination"
+
+    if retry_upload gcloud "${rsync_args[@]}" "$source" "$destination"; then
+        return 0
+    fi
+
+    echo "  ❌ Warning: could not upload the thumbnails to $destination."
+    return 1
+}
+
+# Writes the listing page for the demos named in the TSV file $1 (published
+# name, title, and the path of the demo's thumbnail inside the bucket path,
+# separated by tabs) to the file $2.
+write_index_page() {
+    INDEX_PAGE_TITLE="$INDEX_PAGE_TITLE" \
+    INDEX_PAGE_DATE="$(date -u +%Y-%m-%d)" \
+    PUBLIC_BASE_PATH="$PUBLIC_BASE_PATH" \
+    node -e '
+const fs = require("fs");
+
+const entriesPath = process.argv[1];
+const target = process.argv[2];
+const pageTitle = process.env.INDEX_PAGE_TITLE;
+const date = process.env.INDEX_PAGE_DATE;
+const base = process.env.PUBLIC_BASE_PATH;
+const repository = "https://github.com/GoogleChromeLabs/web-ai-demos";
+
+const escapeHtml = (text) =>
+  text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+
+// What to call a demo whose page carries no title of its own.
+const fromName = (name) => {
+  const words = name.replace(/[-_]+/g, " ").trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+};
+
+const seen = new Set();
+const demos = fs
+  .readFileSync(entriesPath, "utf8")
+  .split("\n")
+  .filter((line) => line.trim())
+  .map((line) => {
+    const [name, title, thumbnail] = line.split("\t");
+    return {
+      name,
+      title: (title || "").trim() || fromName(name),
+      thumbnail: (thumbnail || "").trim(),
+    };
+  })
+  .filter((demo) => !seen.has(demo.name) && seen.add(demo.name))
+  .sort((a, b) => a.title.localeCompare(b.title, "en"));
+
+const cards = demos
+  .map((demo) => {
+    const path = `${base}${demo.name}/`;
+    const lines = ["        <li>", `          <a href="${escapeHtml(path)}">`];
+
+    // A demo the screenshot service has not managed to render yet gets an
+    // empty frame of the same shape, which a later run fills in.
+    if (demo.thumbnail) {
+      lines.push(
+        `            <img src="${escapeHtml(base + demo.thumbnail)}" alt=""`,
+        "                 width=\"1200\" height=\"630\" loading=\"lazy\"",
+        "                 decoding=\"async\">",
+      );
+    } else {
+      lines.push(
+        "            <div class=\"pending\" aria-hidden=\"true\"></div>",
+      );
+    }
+
+    lines.push(
+      `            <h2>${escapeHtml(demo.title)}</h2>`,
+      `            <p>${escapeHtml(path)}</p>`,
+      "          </a>",
+      "        </li>",
+    );
+
+    return lines.join("\n");
+  })
+  .join("\n");
+
+const page = `<!DOCTYPE html>
+<!--
+ Copyright ${date.slice(0, 4)} Google LLC
+ SPDX-License-Identifier: Apache-2.0
+
+ Generated by scripts/sync/sync-web-ai-demos.sh. An edit made here is gone at
+ the next run, so change the script instead.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>${escapeHtml(pageTitle)}</title>
+    <meta name="description"
+          content="${demos.length} demos of built-in AI and client-side AI on the web.">
+    <link rel="icon" href="/favicon.ico">
+    <link rel="stylesheet" href="https://unpkg.com/open-props">
+    <link rel="stylesheet" href="/theme.css">
+    <script src="/components/github-link.js" async defer></script>
+    <script src="/components/cookie-banner.js" async defer></script>
+    <style>
+      .demos {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr));
+        /* Rows need more air than columns: a card is wider than it is tall,
+           so an even gap leaves the rows reading as one block. */
+        gap: 3rem 1.5rem;
+        margin: 2rem 0;
+        padding: 0;
+        list-style: none;
+      }
+
+      .demos a {
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+        height: 100%;
+        padding: 0.75rem;
+        border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+        border-radius: 12px;
+        color: inherit;
+        text-decoration: none;
+      }
+
+      .demos a:hover,
+      .demos a:focus-visible {
+        border-color: #1a73e8;
+        background-color: color-mix(in srgb, #1a73e8 6%, transparent);
+      }
+
+      .demos img,
+      .demos .pending {
+        width: 100%;
+        height: auto;
+        aspect-ratio: 1200 / 630;
+        border-radius: 8px;
+        object-fit: cover;
+        background-color: color-mix(in srgb, currentColor 8%, transparent);
+      }
+
+      .demos h2 {
+        margin: 0;
+        font-size: 1rem;
+        line-height: 1.3;
+      }
+
+      .demos p {
+        margin: 0;
+        font-size: 0.8rem;
+        opacity: 0.7;
+        word-break: break-word;
+      }
+    </style>
+  </head>
+  <body>
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-754F24EHD8"></script>
+    <script>
+      window.dataLayer = window.dataLayer || [];
+      function gtag() {
+        dataLayer.push(arguments);
+      }
+      gtag("js", new Date());
+      gtag("config", "G-754F24EHD8");
+    </script>
+    <header>
+      <a href="https://chrome.dev/"><img src="/logo.svg" alt="Chrome for developers."></a>
+      <h1>${escapeHtml(pageTitle)}</h1>
+    </header>
+    <main>
+      <p>
+        <a href="https://developer.chrome.com/docs/ai/client-side">Client-side AI</a>
+        runs its models on the device, so inference happens there too.
+        <a href="https://developer.chrome.com/docs/ai/built-in">Built-in AI</a> is
+        client-side AI that uses the models the browser ships. Every demo below
+        comes from <a href="${repository}">GoogleChromeLabs/web-ai-demos</a>.
+      </p>
+      <ul class="demos">
+${cards}
+      </ul>
+    </main>
+    <footer>
+      <p>${demos.length} demos, published <time datetime="${date}">${date}</time>.</p>
+    </footer>
+  </body>
+</html>
+`;
+
+fs.writeFileSync(target, page);
+console.log(`  📄 ${target}: ${demos.length} demos listed.`);
+' "$1" "$2"
+}
+
+# Uploads the listing page in $1 to the root of the bucket path, over whatever
+# is there.
+publish_index_page() {
+    local source="$1"
+    local destination="$GCS_BUCKET$INDEX_PAGE"
+
+    if [ "$DRY_RUN" = "true" ]; then
+        echo "  🔎 Dry run: $source would go to $destination."
+        return 0
+    fi
+
+    # One object, so there is no rsync to resume here.
+    if retry_upload gcloud storage cp "$source" "$destination"; then
+        echo "  👍 Listing page published to $destination."
+        return 0
+    fi
+
+    echo "  ❌ Warning: could not upload the listing page to $destination."
     return 1
 }
 
@@ -526,7 +889,7 @@ apply_local_secrets() {
 # --- Setup ---
 echo "Starting synchronization script..."
 
-for tool in git node npm gcloud; do
+for tool in git node npm gcloud curl; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "Error: required tool '$tool' is not on PATH. Exiting." >&2
         exit 1
@@ -622,6 +985,7 @@ synced_static=()
 synced_built=()
 skipped=()
 failed=()
+index_entries=()
 
 for folder in */; do
     folder_name="${folder%/}"
@@ -668,6 +1032,11 @@ for folder in */; do
 
     echo "✅ $label: $verdict — $detail"
 
+    # Every demo that is publishable goes on the listing page, including one
+    # whose build fails further down: the bucket still serves whatever that
+    # demo published last, so leaving it off would hide a page that works.
+    index_entries+=("$demo_name"$'\t'"$(demo_title "$folder_name")")
+
     if [ "$LIST_ONLY" = "true" ]; then
         if [ "$verdict" = "build" ]; then
             synced_built+=("$demo_name")
@@ -710,7 +1079,51 @@ for folder in */; do
     echo
 done
 
-# 7. Report
+# 7. The listing page at the root of the bucket path.
+if [ "$LIST_ONLY" = "false" ] && [ "$DO_INDEX" = "true" ]; then
+    if [ ${#ONLY_FOLDERS[@]} -gt 0 ] || [ "$DO_BUILD" = "false" ]; then
+        echo "Leaving $INDEX_PAGE alone: this run covered part of the demos."
+    elif [ ${#index_entries[@]} -eq 0 ]; then
+        echo "Leaving $INDEX_PAGE alone: this run found no demos to list."
+    else
+        echo "Generating $INDEX_PAGE for ${#index_entries[@]} demos..."
+        index_tsv="$LOG_DIR/index-entries.tsv"
+        index_html="$LOG_DIR/$INDEX_PAGE"
+
+        # The thumbnails outlive a run, so they live in the workspace next to
+        # the checkout, where a reset cannot reach them.
+        thumbnail_dir="$WORKSPACE_DIR/$THUMBNAIL_DIR_NAME"
+        mkdir -p "$thumbnail_dir"
+        restore_thumbnails "$thumbnail_dir"
+
+        : >"$index_tsv"
+        thumbnails=0 missing=()
+        while IFS=$'\t' read -r name title; do
+            if fetch_thumbnail "$name" "$thumbnail_dir"; then
+                printf '%s\t%s\t%s\n' "$name" "$title" \
+                    "$THUMBNAIL_DIR_NAME/$name.jpeg" >>"$index_tsv"
+                thumbnails=$((thumbnails + 1))
+            else
+                printf '%s\t%s\t\n' "$name" "$title" >>"$index_tsv"
+                missing+=("$name")
+            fi
+        done < <(printf '%s\n' "${index_entries[@]}")
+
+        echo "  🖼️  $thumbnails of ${#index_entries[@]} demos have a thumbnail."
+        if [ ${#missing[@]} -gt 0 ]; then
+            echo "     Still waiting on a render of: ${missing[*]}"
+        fi
+
+        if ! { write_index_page "$index_tsv" "$index_html" &&
+            publish_thumbnails "$thumbnail_dir" &&
+            publish_index_page "$index_html"; }; then
+            failed+=("$INDEX_PAGE (listing page)")
+        fi
+    fi
+    echo
+fi
+
+# 8. Report
 echo "-------------------------------------------------------------"
 if [ "$LIST_ONLY" = "true" ]; then
     echo "Plan only (--list): nothing was installed, built, or uploaded."

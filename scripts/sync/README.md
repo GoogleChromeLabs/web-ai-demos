@@ -4,7 +4,8 @@
 Cloud Storage bucket behind <https://chrome.dev/web-ai-demos/>. It clones the
 repository into a scratch workspace, works out what each root-level folder is,
 builds the ones that need building, and uploads the result to
-`gs://chrome-dev-demos/public/web-ai-demos/<demo>/`.
+`gs://chrome-dev-demos/public/web-ai-demos/<demo>/`. Its last step publishes
+the listing page that <https://chrome.dev/web-ai-demos/> serves.
 
 The script is checked in so that the deployment is reviewable and anyone can
 reproduce it. Today it runs every 30 minutes on a maintainer's machine.
@@ -30,8 +31,8 @@ reproduce it. Today it runs every 30 minutes on a maintainer's machine.
 
 `--dry-run` is the default, so an accidental run never touches the bucket.
 `--only NAME` restricts a run to one folder and is repeatable, `--no-build`
-skips demos that need building, and `--no-pull` reuses the workspace as it is.
-`--help` lists everything.
+skips demos that need building, `--no-pull` reuses the workspace as it is, and
+`--no-index` leaves the listing page alone. `--help` lists everything.
 
 A run exits non-zero if any demo failed, which is what makes it usable from
 cron or a systemd timer.
@@ -54,6 +55,36 @@ root.
 
 If your new demo is skipped and you think it shouldn't be, run `--list` and
 read the reason. Usually the fix is an `index.html` at the folder root.
+
+## The listing page
+
+The last step writes `index.html` at the root of the bucket path, which is what
+<https://chrome.dev/web-ai-demos/> serves, and uploads it over whatever is
+there. It lists every demo the run classified as publishable, so a demo added
+to the repository appears on the page by itself.
+
+Each card is titled with the `<title>` of the demo's own entry point
+(`index.html`, `public/index.html`, or `src/index.html`), falling back to the
+published name. A demo whose build failed stays on the page, because the bucket
+still serves whatever that demo published last.
+
+Thumbnails come from the [eleventy screenshot
+service](https://www.11ty.dev/docs/services/screenshot/), which renders a URL
+on demand. A run stores what it gets under `thumbnails/` in the bucket and the
+page serves that copy, for two reasons: the service answers a render it could
+not finish with a placeholder image under HTTP 200 and a day of cache lifetime,
+and roughly half of these demos are heavy enough that some renders fail. A
+thumbnail is fetched when it is missing or more than a week old, a failed fetch
+leaves the stored copy in place, and a demo with no thumbnail yet gets a card
+with no picture until a later run renders one. Every run starts by pulling the
+published thumbnails back into the workspace, so the bucket stays the record of
+what exists.
+
+A run that covers part of the demos (`--only`, `--no-build`) leaves the page
+alone, since its list would be missing everything it did not look at.
+
+Note that `landing-pages/index.html` in this repository is the hand-written
+page this replaced. It is no longer what the site serves.
 
 ## The workspace
 
