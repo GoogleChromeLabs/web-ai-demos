@@ -746,7 +746,9 @@ const page = `<!DOCTYPE html>
       .demos {
         display: grid;
         grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr));
-        gap: 1.5rem;
+        /* Rows need more air than columns: a card is wider than it is tall,
+           so an even gap leaves the rows reading as one block. */
+        gap: 3rem 1.5rem;
         margin: 2rem 0;
         padding: 0;
         list-style: none;
