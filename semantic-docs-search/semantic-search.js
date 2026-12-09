@@ -20,6 +20,18 @@ const EMBEDDER_OPTIONS = { embeddingSpace: "embeddinggemma-300m" };
 // so the store is keyed by the space the API reports rather than by a schema
 // version. This is the fallback for an implementation that reports none.
 const UNKNOWN_SPACE = "unknown";
+
+// Chrome reports the space on every embedding and on the embedder, and the
+// input limit on the embedder. Polyfill releases before 3.0.0 report both in
+// the result's `metadata`, so that stays as the fallback.
+const spaceOf = (embedding, result, active) =>
+  embedding?.embeddingSpace ??
+  active.embeddingSpace ??
+  result.metadata?.embeddingSpace ??
+  UNKNOWN_SPACE;
+
+const inputLimitOf = (result, active) =>
+  active.maxInputTokens ?? result.metadata?.maxInputTokens;
 const IDB_NAME = "semantic-docs-search";
 const IDB_STORE = "chunks";
 const META_STORE = "meta";
@@ -326,7 +338,6 @@ export const buildIndex = async ({ entries, db, onProgress, signal }) => {
       batch.map((piece) => pieceText(piece, byPath.get(piece.path))),
       { taskType: "retrieval-document" },
     );
-    space = result.metadata?.embeddingSpace ?? space;
 
     // The per-embedding token counts are what the model actually read, so the
     // throughput reported here is measured rather than estimated. The rate is
@@ -366,7 +377,7 @@ export const buildIndex = async ({ entries, db, onProgress, signal }) => {
         // for that many parts and converge in one round instead of halving
         // repeatedly. Both numbers come from the implementation; the page
         // still holds no limit of its own.
-        const limit = result.metadata?.maxInputTokens;
+        const limit = inputLimitOf(result, active);
         const wanted = limit
           ? Math.ceil(embedding.statistics.tokenCount / limit)
           : 2;
@@ -380,6 +391,7 @@ export const buildIndex = async ({ entries, db, onProgress, signal }) => {
 
       // Either it fit, or it is a single unsplittable run and the truncated
       // vector is the best available answer for it.
+      space = spaceOf(embedding, result, active);
       records.push({
         id: `${piece.path}#${records.length}`,
         path: piece.path,
@@ -449,13 +461,14 @@ export const search = async (query, index, limit = 10, onProgress) => {
   );
 
   const embedStarted = performance.now();
-  const { embeddings, metadata } = await active.embed(query, {
+  const result = await active.embed(query, {
     taskType: "retrieval-query",
   });
   const embedMilliseconds = performance.now() - embedStarted;
 
-  const queryVector = embeddings[0].values;
-  const space = metadata?.embeddingSpace ?? UNKNOWN_SPACE;
+  const [embedding] = result.embeddings;
+  const queryVector = embedding.values;
+  const space = spaceOf(embedding, result, active);
   const scoreStarted = performance.now();
 
   // Chunks compete individually, then each document is represented by its
@@ -480,7 +493,7 @@ export const search = async (query, index, limit = 10, onProgress) => {
       embedMilliseconds,
       scoreMilliseconds: performance.now() - scoreStarted,
       compared: comparable.length,
-      tokens: embeddings[0].statistics?.tokenCount,
+      tokens: embedding.statistics?.tokenCount,
     },
   };
 };
