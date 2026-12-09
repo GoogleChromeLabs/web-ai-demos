@@ -20,6 +20,7 @@ const EMBEDDER_SOURCES = [
   'semantic-embedder-api-polyfill.js',
   'semantic-embedder-worker.js',
   'semantic-embedder-constants.js',
+  'semantic-embedder-native.js',
 ];
 
 const isEmbedderSource = (id) =>

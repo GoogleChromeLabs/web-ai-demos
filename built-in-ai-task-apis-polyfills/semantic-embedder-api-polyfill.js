@@ -15,6 +15,11 @@
  * so the embedding is optimized for that use case. When omitted, the raw
  * string is embedded as-is with no prefix.
  *
+ * Browsers that run the model themselves, such as Chrome for iOS on WebKit,
+ * set `NATIVE_CONFIG` as for the Prompt API polyfill's native backend. The
+ * polyfill then embeds through the host (`semantic-embedder-native.js`), and
+ * Transformers.js never loads.
+ *
  * This module is the main-thread half and never imports Transformers.js: the
  * model runs in `semantic-embedder-worker.js`, which is spawned from a URL of
  * its own. Pointing the worker at this module's own `import.meta.url` instead
@@ -30,6 +35,10 @@ import {
   MAX_INPUT_TOKENS,
   VALID_TASK_TYPES,
 } from './semantic-embedder-constants.js';
+import {
+  hasNativeBackend,
+  NativeEmbedderWorker,
+} from './semantic-embedder-native.js';
 
 // Tracks which model IDs are currently being downloaded.
 const downloadingModels = new Set();
@@ -85,6 +94,10 @@ function getEnvOverrides() {
  *     that releases the blob URL when one was needed.
  */
 function spawnWorker() {
+  if (hasNativeBackend()) {
+    return { worker: new NativeEmbedderWorker(), revoke: () => {} };
+  }
+
   const configuredUrl = globalThis.SEMANTIC_EMBEDDER_CONFIG?.workerUrl;
 
   if (configuredUrl) {
@@ -149,15 +162,34 @@ function runInTemporaryWorker(action, payload = {}) {
   });
 }
 
+/**
+ * The text of one input: a string, or a `{type: 'text', value}` item.
+ * @param {*} item - The input.
+ * @returns {string} Its text.
+ */
+function inputText(item) {
+  if (typeof item === 'string') {
+    return item;
+  }
+  if (item && typeof item === 'object' && item.type === 'text') {
+    return String(item.value);
+  }
+  throw new TypeError(
+    "Failed to execute 'embed': Every input must be a string or a SemanticEmbedderInput of type 'text'.",
+  );
+}
+
 export class SemanticEmbedder {
   #worker = null;
+  #embeddingSpace = EMBEDDING_SPACE;
   #destroyed = false;
   #destructionReason = null;
   #pendingRequests = new Map();
   #nextRequestId = 0;
 
-  constructor(worker) {
+  constructor(worker, embeddingSpace = EMBEDDING_SPACE) {
     this.#worker = worker;
+    this.#embeddingSpace = embeddingSpace;
 
     this.#worker.onmessage = (e) => {
       if (this.#destroyed) {
@@ -168,7 +200,13 @@ export class SemanticEmbedder {
         const req = this.#pendingRequests.get(msg.requestId);
         if (req) {
           this.#pendingRequests.delete(msg.requestId);
-          req.resolve(msg.result);
+          req.resolve({
+            ...msg.result,
+            embeddings: msg.result.embeddings.map((embedding) => ({
+              ...embedding,
+              embeddingSpace: this.#embeddingSpace,
+            })),
+          });
         }
       } else if (msg.type === 'embed-error') {
         const req = this.#pendingRequests.get(msg.requestId);
@@ -223,10 +261,38 @@ export class SemanticEmbedder {
     this.constructor._checkContext();
   }
 
-  static availability() {
+  /** The space this embedder's vectors are in, the one create() was given. */
+  get embeddingSpace() {
+    return this.#embeddingSpace;
+  }
+
+  /**
+   * Lists the supported embedding spaces.
+   * @returns {Promise<{supportedSpaces: Array<Object>}>}
+   */
+  static params() {
     const p = (async () => {
       this._checkContext();
-      if (typeof WebAssembly === 'undefined') {
+      return {
+        supportedSpaces: [
+          { embeddingSpace: EMBEDDING_SPACE, shutdownDate: null },
+        ],
+      };
+    })();
+    p.catch(() => {});
+    return p;
+  }
+
+  // `embeddingSpace` is required in Chrome; this polyfill defaults it to
+  // EmbeddingGemma's, so pages written before it was added keep working.
+  static availability(options = {}) {
+    const p = (async () => {
+      this._checkContext();
+      const embeddingSpace = options?.embeddingSpace ?? EMBEDDING_SPACE;
+      if (embeddingSpace !== EMBEDDING_SPACE) {
+        return 'unavailable';
+      }
+      if (!hasNativeBackend() && typeof WebAssembly === 'undefined') {
         return 'unavailable';
       }
       const modelId = DEFAULT_MODEL;
@@ -236,6 +302,7 @@ export class SemanticEmbedder {
       const status = await runInTemporaryWorker('availability', {
         modelId,
         dtype: DEFAULT_DTYPE,
+        embeddingSpace,
       });
       return status;
     })();
@@ -261,6 +328,14 @@ export class SemanticEmbedder {
 
     if (options.signal?.aborted) {
       throw options.signal.reason || new DOMException('Aborted', 'AbortError');
+    }
+
+    const embeddingSpace = options.embeddingSpace ?? EMBEDDING_SPACE;
+    if (embeddingSpace !== EMBEDDING_SPACE) {
+      throw new DOMException(
+        `The embedding space "${embeddingSpace}" is not supported.`,
+        'NotSupportedError',
+      );
     }
 
     const modelId = options.model || DEFAULT_MODEL;
@@ -334,6 +409,7 @@ export class SemanticEmbedder {
         type: 'init',
         modelId,
         dtype,
+        embeddingSpace,
         hasMonitor: !!options.monitor,
         env: getEnvOverrides(),
       });
@@ -352,7 +428,7 @@ export class SemanticEmbedder {
 
     fireProgressEvent?.(1);
 
-    const embedder = new this(worker);
+    const embedder = new this(worker, embeddingSpace);
 
     if (options.signal) {
       options.signal.addEventListener(
@@ -398,7 +474,7 @@ export class SemanticEmbedder {
       );
     }
 
-    const inputs = Array.isArray(input) ? input : [input];
+    const inputs = (Array.isArray(input) ? input : [input]).map(inputText);
 
     if (inputs.length === 0) {
       return {

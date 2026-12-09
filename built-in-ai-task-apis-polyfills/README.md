@@ -192,6 +192,7 @@ the browser on first use.
 
 ```js
 const embedder = await SemanticEmbedder.create({
+  embeddingSpace: 'embeddinggemma-300m',
   monitor(m) {
     m.addEventListener('downloadprogress', (e) => {
       console.log(`Download progress: ${Math.round(e.loaded * 100)}%`);
@@ -209,6 +210,12 @@ console.log(embeddings[0].values); // Float32Array of 768 values
 // `truncated` if you need to chunk instead of losing the tail.
 console.log(embeddings[0].statistics); // { tokenCount: 4, truncated: false }
 console.log(metadata); // { embeddingSpace: 'embeddinggemma-300m', maxInputTokens: 2047 }
+
+// As in Chrome, `params()` lists the supported spaces, every embedding names
+// its space, and inputs may also be `{ type: 'text', value }` items.
+console.log(await SemanticEmbedder.params());
+// { supportedSpaces: [{ embeddingSpace: 'embeddinggemma-300m', shutdownDate: null }] }
+console.log(embeddings[0].embeddingSpace); // 'embeddinggemma-300m'
 
 // Semantic search: embed query and corpus with appropriate task prefixes.
 // Supported taskType values: 'semantic-similarity', 'retrieval-query',
@@ -246,6 +253,16 @@ const scores = docsResult.embeddings.map((e) =>
   cosineSimilarity(queryVec, e.values),
 );
 ```
+
+##### Native backend
+
+A browser that runs EmbeddingGemma itself can serve the polyfill with its own
+model, as Chrome for iOS on WebKit does with Chrome's. It sets `NATIVE_CONFIG`
+and provides the bridge of the Prompt API polyfill's
+[native backend](../prompt-api-polyfill/backends/native.js), and answers the
+`embedder.*` commands that
+[`semantic-embedder-native.js`](semantic-embedder-native.js) documents. The
+vectors are then the browser's, in the same space as Chrome's.
 
 #### DecisionModel API
 
