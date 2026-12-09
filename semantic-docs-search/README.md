@@ -36,9 +36,9 @@ passage small enough for the model to read in full.
   piece, so its size depends on the text: across this corpus a token averages
   4.8 characters, ranging from 4.1 to 5.3. Any character budget is therefore a
   guess, and the page never sets one.
-- **The limit is not the page's to know.** It arrives with the result as
-  `metadata.maxInputTokens`, 2,047 for EmbeddingGemma here, and the code reads
-  it from there so a model with a different window needs no edit.
+- **The limit is not the page's to know.** The embedder reports it as
+  `maxInputTokens`, 2,047 for EmbeddingGemma here, and the code reads it from
+  there so a model with a different window needs no edit.
 - **Overflowing is silent.** An oversized input still returns a vector, just one
   built from a prefix of the text. Only `statistics.truncated` distinguishes
   that from a complete reading.

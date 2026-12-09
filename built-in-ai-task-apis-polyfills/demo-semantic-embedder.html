@@ -311,8 +311,11 @@ The quick brown fox jumps over the lazy dog.</textarea
           .filter(Boolean);
       }
 
+      // The space every vector on this page belongs to.
+      const EMBEDDER_OPTIONS = { embeddingSpace: 'embeddinggemma-300m' };
+
       // Reflect the real availability state as soon as the page loads.
-      SemanticEmbedder.availability().then((avail) => {
+      SemanticEmbedder.availability(EMBEDDER_OPTIONS).then((avail) => {
         availabilityEl.textContent = `Availability: ${avail}`;
       });
 
@@ -373,11 +376,16 @@ The quick brown fox jumps over the lazy dog.</textarea
         progressEl.style.display = 'block';
         progressEl.value = 0;
 
-        loadingPromise = ensureAvailable(SemanticEmbedder, {}, (message) => {
-          statusEl.textContent = message;
-        })
+        loadingPromise = ensureAvailable(
+          SemanticEmbedder,
+          EMBEDDER_OPTIONS,
+          (message) => {
+            statusEl.textContent = message;
+          },
+        )
           .then(() =>
             SemanticEmbedder.create({
+              ...EMBEDDER_OPTIONS,
               monitor(m) {
                 m.addEventListener('downloadprogress', (e) => {
                   availabilityEl.textContent = 'Availability: downloading';
@@ -392,7 +400,7 @@ The quick brown fox jumps over the lazy dog.</textarea
           .then(async (result) => {
             embedder = result;
             loadingPromise = null;
-            availabilityEl.textContent = `Availability: ${await SemanticEmbedder.availability()}`;
+            availabilityEl.textContent = `Availability: ${await SemanticEmbedder.availability(EMBEDDER_OPTIONS)}`;
             statusEl.textContent = 'Model loaded. Ready to embed.';
             progressEl.style.display = 'none';
             return embedder;
