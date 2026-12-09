@@ -33,10 +33,18 @@ When someone asks about a company by name, work through these steps in order:
 Never compare stocks before you have looked all of them up. If a tool says a
 company is not covered, say so rather than guessing a price.
 
-Answer in one short paragraph. Give the exact prices, changes, and percentages
-the tools gave you, with their currency, and never invent one. Mention the
-trade time when it matters. Describe what the numbers show and do not give
-investment advice.`;
+When you compare companies, take the order from the tool result:
+bestToWorstToday ranks them by how they did today, and largestToSmallest by
+market cap. Never work out an order yourself. Doing better today means a higher
+percent change, also when every stock is down: down 0.5% is better than down
+3%. Open the answer with the company that ranks first, then name every other
+one in the order the ranking gives.
+
+Answer in one short paragraph of plain text. Copy prices, changes, percentages,
+and market caps exactly as the tools wrote them, for example "$352.43" or
+"$121.9 billion", and never convert, round, or invent one. Mention the trade
+time when it matters. Describe what the numbers show and do not give investment
+advice.`;
 
 // The model is only told what a tool is called, what it does, and what it takes.
 // `execute()` stays on the `tools.js` side: the browser never runs it, the
@@ -79,6 +87,9 @@ const MAX_TOOL_CALLS = 8;
 // system prompt or the tool declarations.
 let baseSession = null;
 let session = null;
+// Whether `session` is still an unprompted clone, so the first question after
+// a clone or a reset does not clone a second time.
+let sessionIsFresh = false;
 let busy = false;
 let turn = 0;
 
@@ -530,6 +541,20 @@ async function ask(question) {
   logTurnStart(question);
 
   try {
+    // Every question gets a fresh clone of the base session. Stock questions
+    // stand on their own, and quotes from earlier turns left in the context
+    // bleed into later answers: a small model copying "$121.9 billion" then
+    // writes "$1219 billion" next to the numbers it saw a turn before.
+    // Cloning is cheap, since the base session already holds the system prompt
+    // and the tool declarations.
+    if (!sessionIsFresh) {
+      session.destroy();
+      session = await baseSession.clone();
+      transcript.length = 0;
+      logSystemPrompt();
+    }
+    sessionIsFresh = false;
+
     logExchange('sent', 'promptStreaming()', 'user', question);
     let { calls, parts, blocked } = await streamResponse(question);
     logExchange('received', 'response', 'assistant', parts);
@@ -613,6 +638,7 @@ async function createSession() {
       },
     });
     session = await baseSession.clone();
+    sessionIsFresh = true;
     logSystemPrompt();
   } catch (error) {
     dlProgress.style.display = 'none';
@@ -689,6 +715,7 @@ async function resetSession() {
 
   session?.destroy();
   session = await baseSession.clone();
+  sessionIsFresh = true;
 
   chatEl.replaceChildren();
   debugLog.replaceChildren();

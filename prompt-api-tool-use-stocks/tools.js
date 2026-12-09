@@ -171,30 +171,11 @@ async function getStockQuotes({ symbols, symbol }) {
     return { error: 'request_failed', message: error.message };
   }
 
-  // Only the fields the model needs. Everything returned here ends up in the
-  // session's context window, so keep the payload small.
-  const quotes = rows.map((row) => ({
-    symbol: row.symbol,
-    name: row.name,
-    exchange: row.exchange,
-    currency: row.currency,
-    price: row.price,
-    change: row.change,
-    changePercent: row.changePercent,
-    open: row.open,
-    high: row.high,
-    low: row.low,
-    previousClose: row.previousClose,
-    volume: row.volume,
-    marketCap: row.marketCap,
-    tradeTime: toTradeTime(row.tradeTime),
-  }));
-
   // One unknown symbol should not cost the model the other quotes, so report
   // it next to them.
-  const found = new Set(quotes.map((quote) => quote.symbol));
+  const found = new Set(rows.map((row) => row.symbol));
   const unknown = wanted.filter((entry) => !found.has(entry));
-  if (quotes.length === 0) {
+  if (rows.length === 0) {
     return {
       error: 'unknown_symbol',
       message:
@@ -202,7 +183,122 @@ async function getStockQuotes({ symbols, symbol }) {
         'up with find_ticker_symbol first.',
     };
   }
-  return unknown.length ? { quotes, unknownSymbols: unknown } : { quotes };
+
+  const result = {};
+
+  // Comparing is arithmetic, and arithmetic is where a small model slips: it
+  // will call a drop of 3.15% "up more" than a drop of 0.31%. So the tool
+  // ranks, and the model only reports the order it is handed. A numbered list
+  // still left the model to read the order out of it, so each ranking is a
+  // finished sentence whose wording carries the order. The rankings come
+  // before the quotes, so they are what the model reads first.
+  if (rows.length > 1) {
+    const ranked = (key, format) => {
+      const entries = rows
+        .filter((row) => typeof row[key] === 'number')
+        .toSorted((a, b) => b[key] - a[key])
+        .map((row) => `${row.name} (${row.symbol}) ${format(row)}`);
+      return entries.length > 2
+        ? `${entries.slice(0, -1).join(', ')}, and last ${entries.at(-1)}`
+        : entries.join(', then ');
+    };
+    result.bestToWorstToday =
+      'Best performer today first: ' +
+      ranked(
+        'changePercent',
+        (row) => `at ${formatPercent(row.changePercent)}`,
+      ) +
+      '.';
+    result.largestToSmallest =
+      'Largest company first: ' +
+      ranked(
+        'marketCap',
+        (row) => `at ${formatLargeAmount(row.marketCap, row.currency)}`,
+      ) +
+      '.';
+  }
+  result.quotes = rows.map(toQuote);
+  // All rows refresh together, so one trade time stands for the whole result.
+  result.asOf = toTradeTime(rows[0].tradeTime);
+  if (unknown.length) {
+    result.unknownSymbols = unknown;
+  }
+  return result;
+}
+
+// ─── Formatting ──────────────────────────────────────────────────────────────
+
+// The quotes reach the model as readable strings, not raw numbers. Turning
+// 121905195979 into "$121.9 billion" is exactly the kind of step a small model
+// gets wrong, and once it is wrong in the answer, it reads as fact.
+
+function formatAmount(value, currency, options = {}) {
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency,
+    ...options,
+  }).format(value);
+}
+
+// "$5.1 trillion" reads better than "$5.1T", and the currency formatter only
+// offers the short form, so the scale word is added separately. One decimal
+// is enough, and every extra digit is one more the model can garble when it
+// copies the amount into its answer.
+function formatLargeAmount(value, currency) {
+  const symbol = formatAmount(0, currency, {
+    maximumFractionDigits: 0,
+  }).replace(/[\d\s.,]/g, '');
+  const scaled = new Intl.NumberFormat('en-US', {
+    notation: 'compact',
+    compactDisplay: 'long',
+    maximumFractionDigits: 1,
+  }).format(value);
+  return `${symbol}${scaled}`;
+}
+
+function formatPercent(value) {
+  return new Intl.NumberFormat('en-US', {
+    style: 'percent',
+    signDisplay: 'exceptZero',
+    maximumFractionDigits: 2,
+  }).format(value / 100);
+}
+
+// One quote, reduced to what an answer needs and formatted the way it should
+// state it. Every field here is one more number the model can mix up with its
+// neighbors when it copies them into its answer, so the day range, volume, and
+// previous close stay out, and `summary` hands over a finished sentence.
+function toQuote(row) {
+  const { currency } = row;
+  const price = formatAmount(row.price, currency);
+  const change = formatAmount(row.change, currency, {
+    signDisplay: 'exceptZero',
+  });
+  const changePercent = formatPercent(row.changePercent);
+  const direction =
+    row.change > 0 ? 'up' : row.change < 0 ? 'down' : 'unchanged';
+  const marketCap =
+    typeof row.marketCap === 'number'
+      ? formatLargeAmount(row.marketCap, currency)
+      : null;
+  return {
+    symbol: row.symbol,
+    name: row.name,
+    // "Down 0.44%", not "down -0.44%": the word carries the sign, and a
+    // doubled one gets copied into the answer as it is.
+    summary:
+      (direction === 'unchanged'
+        ? `${row.name} (${row.symbol}) is unchanged today at ${price}`
+        : `${row.name} (${row.symbol}) is ${direction} ` +
+          `${formatPercent(Math.abs(row.changePercent))} today at ${price}, ` +
+          `a change of ${change}`) +
+      (marketCap ? `, for a market cap of ${marketCap}.` : '.'),
+    price,
+    direction,
+    change,
+    changePercent,
+    marketCap,
+  };
 }
 
 // ─── Declarations ────────────────────────────────────────────────────────────
@@ -217,8 +313,8 @@ export const tools = [
     description:
       'Find the stock ticker symbol of a company by its name, for example ' +
       '"Apple" returns AAPL. Use this whenever a question names a company ' +
-      'rather than a ticker symbol, then pass the symbol to get_stock_quotes. ' +
-      'Only covers a fixed list of large US companies.',
+      'rather than a ticker symbol, then pass the symbol to ' +
+      'get_stock_quotes. Only covers a fixed list of large US companies.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -237,10 +333,12 @@ export const tools = [
     description:
       "Get today's stock quote for one or more ticker symbols: the current " +
       "price, the change since the previous day's close in currency units " +
-      'and in percent, the day range, the volume, and the market cap. Pass ' +
-      'every symbol you want to compare in a single call, up to 10 at a ' +
-      'time, rather than calling this once per symbol. Quotes can be delayed ' +
-      'by up to 20 minutes.',
+      'and in percent, and the market cap, all formatted ready to quote, ' +
+      'plus a one-sentence summary per stock. Pass every symbol you want to ' +
+      'compare in a single call, up to 10 at a time, rather than calling ' +
+      'this once per symbol. With more than one symbol, bestToWorstToday ' +
+      'ranks them by their change today and largestToSmallest by market ' +
+      'cap. Quotes can be delayed by up to 20 minutes.',
     inputSchema: {
       type: 'object',
       properties: {
