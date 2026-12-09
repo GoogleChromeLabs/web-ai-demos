@@ -208,13 +208,13 @@ function readEmbeddingSpace(method, dictionary, options) {
 
 export class SemanticEmbedder {
   #worker = null;
-  #embeddingSpace = EMBEDDING_SPACE;
+  #embeddingSpace;
   #destroyed = false;
   #destructionReason = null;
   #pendingRequests = new Map();
   #nextRequestId = 0;
 
-  constructor(worker, embeddingSpace = EMBEDDING_SPACE) {
+  constructor(worker, embeddingSpace) {
     this.#worker = worker;
     this.#embeddingSpace = embeddingSpace;
 

@@ -29,10 +29,7 @@
  * messages, so the polyfill works the same with either.
  */
 
-import {
-  EMBEDDING_SPACE,
-  MAX_INPUT_TOKENS,
-} from './semantic-embedder-constants.js';
+import { MAX_INPUT_TOKENS } from './semantic-embedder-constants.js';
 
 const DEFAULT_BRIDGE = '__builtInAINativeBridge';
 
@@ -124,7 +121,8 @@ export class NativeEmbedderWorker extends EventTarget {
   onmessage = null;
   onerror = null;
   #terminated = false;
-  #embedderSpace = EMBEDDING_SPACE;
+  // The space `create()` was given, which the polyfill has already checked.
+  #embedderSpace = null;
   // Bridge ids of the running embed requests, by the polyfill's request id.
   #requests = new Map();
 
@@ -165,7 +163,9 @@ export class NativeEmbedderWorker extends EventTarget {
     });
   }
 
-  async #availability({ embeddingSpace = EMBEDDING_SPACE }) {
+  // The polyfill requires `embeddingSpace` before it posts either message, so
+  // the host always hears the space the page asked for.
+  async #availability({ embeddingSpace }) {
     try {
       const result = await getClient().call('embedder.availability', {
         embeddingSpace,
@@ -176,7 +176,7 @@ export class NativeEmbedderWorker extends EventTarget {
     }
   }
 
-  async #init({ embeddingSpace = EMBEDDING_SPACE, hasMonitor }) {
+  async #init({ embeddingSpace, hasMonitor }) {
     this.#embedderSpace = embeddingSpace;
     try {
       await getClient().call(
