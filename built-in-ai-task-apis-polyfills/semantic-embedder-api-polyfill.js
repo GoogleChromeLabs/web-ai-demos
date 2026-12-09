@@ -179,6 +179,33 @@ function inputText(item) {
   );
 }
 
+/**
+ * Reads `embeddingSpace` the way Chrome's WebIDL bindings do: the options
+ * argument is required, and so is its `embeddingSpace` member.
+ *
+ * @param {string} method The static method being called.
+ * @param {string} dictionary The WebIDL dictionary `options` converts to.
+ * @param {Object} options The options the page passed.
+ * @returns {string} The requested embedding space.
+ */
+function readEmbeddingSpace(method, dictionary, options) {
+  const prefix = `Failed to execute '${method}' on 'SemanticEmbedder': `;
+  if (options === undefined) {
+    throw new TypeError(`${prefix}1 argument required, but only 0 present.`);
+  }
+  if (options !== null && typeof options !== 'object') {
+    throw new TypeError(
+      `${prefix}The provided value is not of type '${dictionary}'.`,
+    );
+  }
+  if (options?.embeddingSpace === undefined) {
+    throw new TypeError(
+      `${prefix}Failed to read the 'embeddingSpace' property from '${dictionary}': Required member is undefined.`,
+    );
+  }
+  return String(options.embeddingSpace);
+}
+
 export class SemanticEmbedder {
   #worker = null;
   #embeddingSpace = EMBEDDING_SPACE;
@@ -283,12 +310,16 @@ export class SemanticEmbedder {
     return p;
   }
 
-  // `embeddingSpace` is required in Chrome; this polyfill defaults it to
-  // EmbeddingGemma's, so pages written before it was added keep working.
-  static availability(options = {}) {
+  // As in Chrome, `embeddingSpace` is required, so a page always knows which
+  // space its vectors belong to.
+  static availability(options) {
     const p = (async () => {
+      const embeddingSpace = readEmbeddingSpace(
+        'availability',
+        'SemanticEmbedderCreateCoreOptions',
+        options,
+      );
       this._checkContext();
-      const embeddingSpace = options?.embeddingSpace ?? EMBEDDING_SPACE;
       if (embeddingSpace !== EMBEDDING_SPACE) {
         return 'unavailable';
       }
@@ -317,20 +348,24 @@ export class SemanticEmbedder {
   // events, since that's the only way to bootstrap the model on the
   // vast majority of browsers with no native implementation to fall
   // back on, and the spec frames the native gap as temporary.
-  static create(options = {}) {
+  static create(options) {
     const p = this._createInternal(options);
     p.catch(() => {});
     return p;
   }
 
-  static async _createInternal(options = {}) {
+  static async _createInternal(options) {
+    const embeddingSpace = readEmbeddingSpace(
+      'create',
+      'SemanticEmbedderCreateOptions',
+      options,
+    );
     this._checkContext();
 
     if (options.signal?.aborted) {
       throw options.signal.reason || new DOMException('Aborted', 'AbortError');
     }
 
-    const embeddingSpace = options.embeddingSpace ?? EMBEDDING_SPACE;
     if (embeddingSpace !== EMBEDDING_SPACE) {
       throw new DOMException(
         `The embedding space "${embeddingSpace}" is not supported.`,

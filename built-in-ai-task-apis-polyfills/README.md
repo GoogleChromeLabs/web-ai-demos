@@ -190,6 +190,10 @@ Backed by
 via `@huggingface/transformers`. The model (~420 MB) is downloaded and cached in
 the browser on first use.
 
+As in Chrome, `availability()` and `create()` require an `embeddingSpace`, so a
+browser model update can never silently hand you vectors from another space.
+Calls without one reject with a `TypeError`.
+
 ```js
 const embedder = await SemanticEmbedder.create({
   embeddingSpace: 'embeddinggemma-300m',
