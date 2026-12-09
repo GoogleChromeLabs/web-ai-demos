@@ -6,6 +6,10 @@
 // shared_ui.js
 // NON-CORE LOGIC: Common UI elements, initialization boilerplate, and helpers
 
+// The space every vector in these prototypes belongs to. Chrome requires it in
+// both `availability()` and `create()`.
+const EMBEDDER_OPTIONS = { embeddingSpace: 'embeddinggemma-300m' };
+
 /**
  * Initializes the AI API and handles the download/status UI updates.
  * @param {HTMLElement} statusBarElement 
@@ -16,7 +20,7 @@ export async function initializeApp(statusBarElement) {
     statusBarElement.className = "status-bar";
     
     try {
-        const availability = await window.SemanticEmbedder.availability();
+        const availability = await window.SemanticEmbedder.availability(EMBEDDER_OPTIONS);
         
         if (availability === 'unavailable') {
             throw new Error(`Embedder API is not available.`);
@@ -52,9 +56,9 @@ export async function initializeApp(statusBarElement) {
             ? "Checking Semantic Embedder API (downloading model)..."
             : "Creating Embedder session...";
 
-        // The same options `availability()` was asked about, which are none
-        // besides the monitor.
+        // The same options `availability()` was asked about, plus the monitor.
         const embedder = await window.SemanticEmbedder.create({
+            ...EMBEDDER_OPTIONS,
             monitor(m) {
                 m.addEventListener('downloadprogress', (e) => {
                     if (!downloadNeeded) return;
