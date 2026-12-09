@@ -12,6 +12,10 @@ import { ensureUserActivation } from "./user-activation.js";
 
 const BATCH_SIZE = 8;
 
+// The space to embed in. Chrome requires it in both `availability()` and
+// `create()`.
+const EMBEDDER_OPTIONS = { embeddingSpace: "embeddinggemma-300m" };
+
 // Vectors only mean something within the embedding space that produced them,
 // so the store is keyed by the space the API reports rather than by a schema
 // version. This is the fallback for an implementation that reports none.
@@ -42,7 +46,7 @@ export const implementation = async () => {
 
 export const availability = async () => {
   const api = await loadSemanticEmbedder();
-  return api.availability();
+  return api.availability(EMBEDDER_OPTIONS);
 };
 
 const getEmbedder = async (onDownloadProgress, onActivationNeeded) => {
@@ -51,14 +55,15 @@ const getEmbedder = async (onDownloadProgress, onActivationNeeded) => {
   }
 
   const api = await loadSemanticEmbedder();
-  // The same options as `create()`, which takes none besides the monitor.
-  const state = await api.availability();
+  // The same options as `create()`, besides the monitor.
+  const state = await api.availability(EMBEDDER_OPTIONS);
   if (state === "unavailable") {
     throw new Error("The Semantic Embedder API is unavailable.");
   }
   await ensureUserActivation(state, onActivationNeeded);
 
   embedder = await api.create({
+    ...EMBEDDER_OPTIONS,
     monitor(monitor) {
       monitor.addEventListener("downloadprogress", (event) => {
         onDownloadProgress?.(event.loaded);

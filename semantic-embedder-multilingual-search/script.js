@@ -13,6 +13,10 @@ const passages = [...document.querySelectorAll("[data-passage]")];
 let embedder;
 let passageVectors;
 
+// The space every vector on this page belongs to. Chrome requires it in both
+// `availability()` and `create()`.
+const EMBEDDER_OPTIONS = { embeddingSpace: "embeddinggemma-300m" };
+
 const passageText = (passage) =>
   `${passage.querySelector("h3").textContent}\n${passage.querySelector("p").textContent}`;
 
@@ -23,7 +27,8 @@ const checkAvailability = async () => {
     return;
   }
 
-  const availability = await self.SemanticEmbedder.availability();
+  const availability =
+    await self.SemanticEmbedder.availability(EMBEDDER_OPTIONS);
   status.textContent =
     availability === "available"
       ? "SemanticEmbedder is ready."
@@ -55,10 +60,11 @@ const getEmbedder = async () => {
     return embedder;
   }
 
-  // Asked again right before `create()`, with the same options, which are none
-  // besides the monitor: the model may have been downloaded or evicted since
-  // the page loaded.
-  const availability = await self.SemanticEmbedder.availability();
+  // Asked again right before `create()`, with the same options besides the
+  // monitor: the model may have been downloaded or evicted since the page
+  // loaded.
+  const availability =
+    await self.SemanticEmbedder.availability(EMBEDDER_OPTIONS);
   if (availability === "unavailable") {
     throw new Error("SemanticEmbedder is unavailable.");
   }
@@ -70,6 +76,7 @@ const getEmbedder = async () => {
   progress.hidden = false;
   status.textContent = "Preparing the model…";
   embedder = await self.SemanticEmbedder.create({
+    ...EMBEDDER_OPTIONS,
     monitor(monitor) {
       monitor.addEventListener("downloadprogress", (event) => {
         progress.value = event.loaded;
