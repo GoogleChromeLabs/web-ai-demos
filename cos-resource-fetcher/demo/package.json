@@ -13,7 +13,7 @@
     "cos-resource-fetcher": "file:.."
   },
   "devDependencies": {
-    "vite": "^8.3.3"
+    "vite": "^8.3.7"
   },
   "license": "Apache-2.0",
   "private": true
